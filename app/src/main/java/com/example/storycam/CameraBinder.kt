@@ -7,6 +7,7 @@ import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraInfoUnavailableException
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.ImageCapture
 import androidx.camera.core.Preview
 import androidx.camera.core.UseCaseGroup
 import androidx.camera.lifecycle.ProcessCameraProvider
@@ -22,6 +23,7 @@ import androidx.lifecycle.LifecycleOwner
 data class BindResult(
     val camera: Camera? = null,
     val videoCapture: VideoCapture<Recorder>? = null,
+    val imageCapture: ImageCapture? = null,
     val lensFacing: Int = CameraSelector.LENS_FACING_BACK,
     val supportedFps: List<Int> = emptyList(),
     val fps: Int = 30,
@@ -45,11 +47,15 @@ private fun lensName(lens: Int) =
     if (lens == CameraSelector.LENS_FACING_BACK) "posteriore" else "anteriore"
 
 /**
- * Collega Preview + VideoCapture al lifecycle gestendo in modo "graceful":
+ * Collega Preview + VideoCapture + ImageCapture al lifecycle gestendo in modo "graceful":
  *  - fotocamera richiesta non disponibile  -> usa l'altra e avvisa
  *  - qualità non supportata                -> scala alla più vicina e avvisa
  *  - FPS non supportati                    -> usa il valore supportato più vicino e avvisa
- *  - combinazione non accettata dal device -> riprova senza target FPS e avvisa
+ *  - combinazione non accettata dal device -> riprova senza target FPS e, se serve, senza foto
+ *
+ * Se [existingVideoCapture] è valorizzato (cambio fotocamera DURANTE una registrazione
+ * "persistente") viene riutilizzata la stessa istanza di VideoCapture/Recorder, così la
+ * registrazione prosegue sulla nuova fotocamera.
  */
 @OptIn(ExperimentalCamera2Interop::class)
 fun bindCamera(
@@ -59,6 +65,7 @@ fun bindCamera(
     requestedLens: Int,
     requestedFps: Int,
     requestedQuality: Quality,
+    existingVideoCapture: VideoCapture<Recorder>? = null,
 ): BindResult {
     val notices = mutableListOf<String>()
     fun fail(msg: String) = BindResult(lensFacing = requestedLens, error = msg)
@@ -94,7 +101,7 @@ fun bindCamera(
     } else {
         known.dropWhile { it != requestedQuality }.firstOrNull { it in qualities } ?: qualities.first()
     }
-    if (quality != requestedQuality) {
+    if (existingVideoCapture == null && quality != requestedQuality) {
         notices += "${qualityLabel(requestedQuality)} non supportato: uso ${qualityLabel(quality)}."
     }
 
@@ -110,54 +117,87 @@ fun bindCamera(
     } else {
         supportedFps.filter { it <= requestedFps }.maxOrNull() ?: supportedFps.first()
     }
-    if (fps != requestedFps) {
+    if (existingVideoCapture == null && fps != requestedFps) {
         notices += "$requestedFps fps non supportati da questa fotocamera: uso $fps fps."
     }
     fun rangeFor(f: Int): Range<Int>? =
         ranges.firstOrNull { it.lower == f && it.upper == f }
             ?: ranges.filter { f >= it.lower && f <= it.upper }.minByOrNull { it.upper - it.lower }
 
-    fun tryBind(fpsRange: Range<Int>?): Pair<Camera, VideoCapture<Recorder>> {
+    fun tryBind(
+        fpsRange: Range<Int>?,
+        withImage: Boolean,
+    ): Triple<Camera, VideoCapture<Recorder>, ImageCapture?> {
         val preview = Preview.Builder().build().also {
             it.setSurfaceProvider(previewView.surfaceProvider)
         }
-        val recorder = Recorder.Builder()
-            .setQualitySelector(
-                QualitySelector.from(quality, FallbackStrategy.lowerQualityOrHigherThan(quality))
-            )
-            .build()
-        val vcBuilder = VideoCapture.Builder(recorder)
-        if (fpsRange != null) vcBuilder.setTargetFrameRate(fpsRange)
-        val videoCapture = vcBuilder.build()
+        val videoCapture = existingVideoCapture ?: run {
+            val recorder = Recorder.Builder()
+                .setQualitySelector(
+                    QualitySelector.from(quality, FallbackStrategy.lowerQualityOrHigherThan(quality))
+                )
+                .build()
+            val builder = VideoCapture.Builder(recorder)
+            if (fpsRange != null) builder.setTargetFrameRate(fpsRange)
+            builder.build()
+        }
+        val imageCapture = if (withImage) {
+            ImageCapture.Builder()
+                .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
+                .build()
+        } else {
+            null
+        }
 
         val group = UseCaseGroup.Builder()
             .addUseCase(preview)
             .addUseCase(videoCapture)
-            .apply { previewView.viewPort?.let { setViewPort(it) } } // anteprima = inquadratura del video
+            .apply {
+                imageCapture?.let { addUseCase(it) }
+                previewView.viewPort?.let { setViewPort(it) } // anteprima = inquadratura di video e foto
+            }
             .build()
 
         provider.unbindAll()
-        return provider.bindToLifecycle(owner, selector, group) to videoCapture
+        val camera = provider.bindToLifecycle(owner, selector, group)
+        return Triple(camera, videoCapture, imageCapture)
     }
 
-    var bound: Pair<Camera, VideoCapture<Recorder>>? = null
-    var finalFps = fps
-    try {
-        bound = tryBind(rangeFor(fps))
-    } catch (e: Exception) {
-        notices += "Impossibile usare $fps fps a ${qualityLabel(quality)}: uso l'impostazione predefinita del dispositivo."
-        finalFps = if (30 in supportedFps) 30 else supportedFps.first()
+    // Tentativi in ordine: (fps + foto) -> (default + foto) -> (default, senza foto)
+    val attempts: List<Pair<Range<Int>?, Boolean>> =
+        listOf(rangeFor(fps) to true, null to true, null to false).distinct()
+
+    var bound: Triple<Camera, VideoCapture<Recorder>, ImageCapture?>? = null
+    var usedIndex = -1
+    var lastError: Exception? = null
+    for ((i, attempt) in attempts.withIndex()) {
         try {
-            bound = tryBind(null)
-        } catch (e2: Exception) {
-            return fail("Impossibile avviare la fotocamera: ${e2.localizedMessage}")
+            bound = tryBind(attempt.first, attempt.second)
+            usedIndex = i
+            break
+        } catch (e: Exception) {
+            lastError = e
         }
     }
-    val (camera, videoCapture) = bound ?: return fail("Impossibile avviare la fotocamera.")
-    val zoomState = camera.cameraInfo.zoomState.value
+    val result = bound
+        ?: return fail("Impossibile avviare la fotocamera: ${lastError?.localizedMessage}")
+    val usedRange = attempts[usedIndex].first
+    val usedImage = attempts[usedIndex].second
+
+    var finalFps = fps
+    if (existingVideoCapture == null && attempts.first().first != null && usedRange == null) {
+        notices += "Impossibile usare $fps fps a ${qualityLabel(quality)}: uso l'impostazione predefinita del dispositivo."
+        finalFps = if (30 in supportedFps) 30 else supportedFps.first()
+    }
+    if (!usedImage) {
+        notices += "Con questa configurazione il dispositivo non supporta anche lo scatto di foto: resta attiva solo la registrazione."
+    }
+
+    val zoomState = result.first.cameraInfo.zoomState.value
     return BindResult(
-        camera = camera,
-        videoCapture = videoCapture,
+        camera = result.first,
+        videoCapture = result.second,
+        imageCapture = result.third,
         lensFacing = lens,
         supportedFps = supportedFps,
         fps = finalFps,

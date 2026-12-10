@@ -6,7 +6,10 @@ import android.content.pm.PackageManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.ImageCapture
+import androidx.camera.core.ImageCaptureException
 import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.video.ExperimentalPersistentRecording
 import androidx.camera.video.FileOutputOptions
 import androidx.camera.video.Quality
 import androidx.camera.video.Recording
@@ -20,6 +23,7 @@ import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -46,6 +50,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -71,6 +76,10 @@ import kotlin.math.abs
 import kotlin.math.pow
 
 private const val MAX_RECORDING_MS = 60_000L
+private const val HOLD_MS = 350L
+
+/** STORY: tocco = foto, pressione prolungata = video. VIDEO: tocco = avvia, secondo tocco = ferma. */
+private enum class CaptureMode { STORY, VIDEO }
 
 /** Stato dello zoom: il gesto imposta `target`, un loop per-frame lo insegue (zoom fluido). */
 private class ZoomHolder {
@@ -83,7 +92,7 @@ private class ZoomHolder {
 }
 
 @Composable
-fun CameraScreen(onRecorded: (File) -> Unit) {
+fun CameraScreen(onCaptured: (File) -> Unit) {
     val context = LocalContext.current
     fun granted(p: String) =
         ContextCompat.checkSelfPermission(context, p) == PackageManager.PERMISSION_GRANTED
@@ -102,7 +111,7 @@ fun CameraScreen(onRecorded: (File) -> Unit) {
     }
 
     if (hasCamera) {
-        CameraContent(hasAudio = hasAudio, onRecorded = onRecorded)
+        CameraContent(hasAudio = hasAudio, onCaptured = onCaptured)
     } else {
         Column(
             modifier = Modifier.fillMaxSize().background(Color.Black).padding(32.dp),
@@ -120,9 +129,10 @@ fun CameraScreen(onRecorded: (File) -> Unit) {
     }
 }
 
+@OptIn(ExperimentalPersistentRecording::class)
 @SuppressLint("MissingPermission")
 @Composable
-private fun CameraContent(hasAudio: Boolean, onRecorded: (File) -> Unit) {
+private fun CameraContent(hasAudio: Boolean, onCaptured: (File) -> Unit) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val haptics = LocalHapticFeedback.current
@@ -137,6 +147,7 @@ private fun CameraContent(hasAudio: Boolean, onRecorded: (File) -> Unit) {
     val zoom = remember { ZoomHolder() }
     val pressZoom = remember { floatArrayOf(1f) }
 
+    var mode by remember { mutableStateOf(CaptureMode.STORY) }
     var lens by remember { mutableIntStateOf(CameraSelector.LENS_FACING_BACK) }
     var requestedFps by remember { mutableIntStateOf(30) }
     var requestedQuality by remember { mutableStateOf(Quality.FHD) }
@@ -146,19 +157,32 @@ private fun CameraContent(hasAudio: Boolean, onRecorded: (File) -> Unit) {
     var notice by remember { mutableStateOf<String?>(null) }
     var isRecording by remember { mutableStateOf(false) }
     var recording by remember { mutableStateOf<Recording?>(null) }
+    var photoBusy by remember { mutableStateOf(false) }
     var elapsedMs by remember { mutableLongStateOf(0L) }
 
-    // (Ri)collega la camera quando cambiano fotocamera, FPS o qualità
+    // (Ri)collega la camera quando cambiano fotocamera, FPS o qualità.
+    // Se si sta registrando, riusa lo stesso VideoCapture: la registrazione (persistente) continua.
     LaunchedEffect(lens, requestedFps, requestedQuality) {
         val provider = ProcessCameraProvider.getInstance(context).await()
         providerRef = provider
-        val result = bindCamera(provider, lifecycleOwner, previewView, lens, requestedFps, requestedQuality)
+        val reuse = if (recording != null) bind?.videoCapture else null
+        val previousLens = bind?.lensFacing
+        val result = bindCamera(
+            provider, lifecycleOwner, previewView, lens, requestedFps, requestedQuality, reuse
+        )
+        if (reuse != null && result.error != null && previousLens != null && previousLens != lens) {
+            // Cambio non riuscito durante la registrazione: torna alla fotocamera precedente
+            notice = "Impossibile cambiare fotocamera durante la registrazione."
+            lens = previousLens
+            return@LaunchedEffect
+        }
         bind = result
         zoom.min = result.minZoom
         zoom.max = result.maxZoom
         zoom.set(1f)
+        pressZoom[0] = 1f
         val messages = result.notices + listOfNotNull(result.error)
-        notice = messages.takeIf { it.isNotEmpty() }?.joinToString("\n")
+        if (messages.isNotEmpty()) notice = messages.joinToString("\n")
     }
 
     // Avvisi che spariscono da soli
@@ -175,7 +199,7 @@ private fun CameraContent(hasAudio: Boolean, onRecorded: (File) -> Unit) {
         var current = cam.cameraInfo.zoomState.value?.zoomRatio ?: 1f
         zoom.shown = current
         while (isActive) {
-            androidx.compose.runtime.withFrameNanos { }
+            withFrameNanos { }
             val diff = zoom.target - current
             if (abs(diff) > 0.002f) {
                 current += diff * 0.3f
@@ -205,11 +229,41 @@ private fun CameraContent(hasAudio: Boolean, onRecorded: (File) -> Unit) {
         }
     }
 
+    // Si può girare la camera anche durante la ripresa
     fun flip() {
-        if (isRecording || recording != null) return
+        if (bind?.videoCapture == null || photoBusy) return
         val current = bind?.lensFacing ?: lens
         lens = if (current == CameraSelector.LENS_FACING_BACK)
             CameraSelector.LENS_FACING_FRONT else CameraSelector.LENS_FACING_BACK
+    }
+
+    fun takePhoto() {
+        val ic = bind?.imageCapture
+        if (ic == null) {
+            notice = "Lo scatto di foto non è disponibile con questa configurazione."
+            return
+        }
+        if (photoBusy || recording != null) return
+        photoBusy = true
+        val file = File(context.cacheDir, "photo_${System.currentTimeMillis()}.jpg")
+        val options = ImageCapture.OutputFileOptions.Builder(file).build()
+        ic.takePicture(
+            options,
+            ContextCompat.getMainExecutor(context),
+            object : ImageCapture.OnImageSavedCallback {
+                override fun onImageSaved(output: ImageCapture.OutputFileResults) {
+                    photoBusy = false
+                    onCaptured(file)
+                }
+
+                override fun onError(exception: ImageCaptureException) {
+                    photoBusy = false
+                    file.delete()
+                    notice = "Scatto non riuscito: ${exception.localizedMessage}"
+                }
+            },
+        )
+        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
     }
 
     fun startRecording(): Boolean {
@@ -220,6 +274,7 @@ private fun CameraContent(hasAudio: Boolean, onRecorded: (File) -> Unit) {
             .setDurationLimitMillis(MAX_RECORDING_MS)
             .build()
         var pending = vc.output.prepareRecording(context, options)
+            .asPersistentRecording() // la registrazione sopravvive al cambio fotocamera
         if (hasAudio) pending = pending.withAudioEnabled()
         pressZoom[0] = zoom.target
         recording = pending.start(ContextCompat.getMainExecutor(context)) { event ->
@@ -233,11 +288,11 @@ private fun CameraContent(hasAudio: Boolean, onRecorded: (File) -> Unit) {
                     val ok = event.error == VideoRecordEvent.Finalize.ERROR_NONE ||
                         event.error == VideoRecordEvent.Finalize.ERROR_DURATION_LIMIT_REACHED
                     if (ok && file.exists() && file.length() > 0) {
-                        onRecorded(file)
+                        onCaptured(file)
                     } else {
                         file.delete()
                         notice = if (event.error == VideoRecordEvent.Finalize.ERROR_NO_VALID_DATA) {
-                            "Tieni premuto più a lungo per registrare."
+                            "Registrazione troppo breve."
                         } else {
                             "Registrazione non riuscita (codice ${event.error})."
                         }
@@ -250,10 +305,18 @@ private fun CameraContent(hasAudio: Boolean, onRecorded: (File) -> Unit) {
         return true
     }
 
+    /** Tocco breve sul pulsante. */
+    fun onButtonTap() {
+        when (mode) {
+            CaptureMode.STORY -> takePhoto()
+            CaptureMode.VIDEO -> if (recording != null) recording?.stop() else startRecording()
+        }
+    }
+
     Box(Modifier.fillMaxSize().background(Color.Black)) {
         AndroidView(factory = { previewView }, modifier = Modifier.fillMaxSize())
 
-        // Livello gesti: pizzica per zoomare, doppio tap per girare la camera
+        // Livello gesti: pizzica per zoomare, doppio tap per girare la camera (anche mentre registri)
         Box(
             Modifier
                 .fillMaxSize()
@@ -272,20 +335,21 @@ private fun CameraContent(hasAudio: Boolean, onRecorded: (File) -> Unit) {
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             val current = bind
-            val controlsEnabled = !isRecording && current?.videoCapture != null
+            val ready = current?.videoCapture != null
+            val idle = ready && !isRecording
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                 val fpsOptions = current?.supportedFps?.takeIf { it.isNotEmpty() } ?: listOf(24, 30, 60)
                 fpsOptions.forEach { f ->
-                    Pill("$f fps", selected = (current?.fps ?: requestedFps) == f, enabled = controlsEnabled) {
+                    Pill("$f fps", selected = (current?.fps ?: requestedFps) == f, enabled = idle) {
                         requestedFps = f
                     }
                 }
                 Spacer(Modifier.width(8.dp))
-                Pill("↻ Gira", selected = false, enabled = controlsEnabled) { flip() }
+                Pill("↻ Gira", selected = false, enabled = ready && !photoBusy) { flip() }
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 current?.supportedQualities?.sortedBy { qualityRank(it) }?.forEach { q ->
-                    Pill(qualityLabel(q), selected = current?.quality == q, enabled = controlsEnabled) {
+                    Pill(qualityLabel(q), selected = current?.quality == q, enabled = idle) {
                         requestedQuality = q
                     }
                 }
@@ -306,7 +370,7 @@ private fun CameraContent(hasAudio: Boolean, onRecorded: (File) -> Unit) {
 
         // Controlli in basso
         Column(
-            modifier = Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(bottom = 24.dp),
+            modifier = Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(bottom = 16.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
@@ -322,21 +386,36 @@ private fun CameraContent(hasAudio: Boolean, onRecorded: (File) -> Unit) {
                 Text("%.1f×".format(zoom.shown), color = Color.White, fontWeight = FontWeight.Bold)
             }
             RecordButton(
+                mode = mode,
                 isRecording = isRecording,
-                enabled = bind?.videoCapture != null,
-                onStart = { startRecording() },
+                enabled = bind?.videoCapture != null && !photoBusy,
+                onTap = { onButtonTap() },
+                onHoldStart = { startRecording() },
                 onDrag = { dy ->
                     // trascina verso l'alto = zoom in (3 ottave su 220dp)
                     zoom.set(pressZoom[0] * 2f.pow(-dy / dragRangePx * 3f))
                 },
-                onStop = { recording?.stop() },
+                onHoldEnd = { recording?.stop() },
             )
             Text(
-                if (isRecording) "Rilascia per fermare · scorri in su per zoomare"
-                else "Tieni premuto per registrare",
+                when {
+                    mode == CaptureMode.STORY && isRecording -> "Rilascia per fermare · scorri in su per zoomare"
+                    mode == CaptureMode.STORY -> "Tocca per la foto · tieni premuto per registrare"
+                    isRecording -> "Tocca per fermare la registrazione"
+                    else -> "Tocca per avviare la registrazione"
+                },
                 color = Color.White.copy(alpha = 0.85f),
                 fontSize = 13.sp,
+                textAlign = TextAlign.Center,
             )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Pill("Storia", selected = mode == CaptureMode.STORY, enabled = !isRecording) {
+                    mode = CaptureMode.STORY
+                }
+                Pill("Video", selected = mode == CaptureMode.VIDEO, enabled = !isRecording) {
+                    mode = CaptureMode.VIDEO
+                }
+            }
         }
     }
 }
@@ -349,21 +428,34 @@ private fun qualityRank(q: Quality) = when (q) {
     else -> 4
 }
 
-/** Pulsante "tieni premuto": la registrazione dura quanto il dito resta giù; il trascinamento verticale zooma. */
+/**
+ * Pulsante di scatto/registrazione.
+ *  - Modalità STORY: tocco breve = foto; pressione prolungata = video (finché tieni premuto),
+ *    con trascinamento verticale per lo zoom.
+ *  - Modalità VIDEO: un tocco avvia la registrazione, il tocco successivo la ferma.
+ */
 @Composable
 private fun RecordButton(
+    mode: CaptureMode,
     isRecording: Boolean,
     enabled: Boolean,
-    onStart: () -> Boolean,
+    onTap: () -> Unit,
+    onHoldStart: () -> Boolean,
     onDrag: (Float) -> Unit,
-    onStop: () -> Unit,
+    onHoldEnd: () -> Unit,
 ) {
-    val currentStart by rememberUpdatedState(onStart)
-    val currentDrag by rememberUpdatedState(onDrag)
-    val currentStop by rememberUpdatedState(onStop)
+    val currentMode by rememberUpdatedState(mode)
     val currentEnabled by rememberUpdatedState(enabled)
-    val outer by animateDpAsState(if (isRecording) 104.dp else 80.dp, label = "outer")
+    val currentTap by rememberUpdatedState(onTap)
+    val currentHoldStart by rememberUpdatedState(onHoldStart)
+    val currentDrag by rememberUpdatedState(onDrag)
+    val currentHoldEnd by rememberUpdatedState(onHoldEnd)
+
+    val holdLook = isRecording && mode == CaptureMode.STORY
+    val outer by animateDpAsState(if (holdLook) 104.dp else 80.dp, label = "outer")
     val inner by animateDpAsState(if (isRecording) 44.dp else 62.dp, label = "inner")
+    val innerShape = if (isRecording && mode == CaptureMode.VIDEO) RoundedCornerShape(10.dp) else CircleShape
+    val ringColor = if (mode == CaptureMode.VIDEO) Color(0xFFFF3B30) else Color.White
 
     Box(
         modifier = Modifier
@@ -371,8 +463,37 @@ private fun RecordButton(
             .pointerInput(Unit) {
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
-                    if (!currentEnabled || !currentStart()) return@awaitEachGesture
+                    if (!currentEnabled) return@awaitEachGesture
                     down.consume()
+
+                    if (currentMode == CaptureMode.VIDEO) {
+                        val up = waitForUpOrCancellation()
+                        if (up != null) {
+                            up.consume()
+                            currentTap()
+                        }
+                        return@awaitEachGesture
+                    }
+
+                    // STORY: se il dito si alza entro HOLD_MS è un tocco (foto)
+                    var released = false
+                    withTimeoutOrNull(HOLD_MS) {
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val change = event.changes.firstOrNull { it.id == down.id }
+                            if (change == null || !change.pressed) {
+                                released = true
+                                break
+                            }
+                        }
+                    }
+                    if (released) {
+                        currentTap()
+                        return@awaitEachGesture
+                    }
+
+                    // Pressione prolungata: registra finché il dito resta giù
+                    if (!currentHoldStart()) return@awaitEachGesture
                     while (true) {
                         val event = awaitPointerEvent()
                         val change = event.changes.firstOrNull { it.id == down.id } ?: break
@@ -383,13 +504,13 @@ private fun RecordButton(
                         currentDrag(change.position.y - down.position.y)
                         change.consume()
                     }
-                    currentStop()
+                    currentHoldEnd()
                 }
             },
         contentAlignment = Alignment.Center,
     ) {
-        Box(Modifier.size(outer).border(4.dp, Color.White, CircleShape))
-        Box(Modifier.size(inner).clip(CircleShape).background(Color(0xFFFF3B30)))
+        Box(Modifier.size(outer).border(4.dp, ringColor, CircleShape))
+        Box(Modifier.size(inner).clip(innerShape).background(Color(0xFFFF3B30)))
     }
 }
 

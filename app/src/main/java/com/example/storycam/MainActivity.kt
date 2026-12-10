@@ -26,10 +26,13 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    /** Elimina dalla cache i video più vecchi di 24 ore. */
+    /** Elimina dalla cache foto e video più vecchi di 24 ore. */
     private fun cleanOldRecordings() {
         val limit = System.currentTimeMillis() - 24L * 60 * 60 * 1000
-        cacheDir.listFiles { f -> f.name.startsWith("story_") && f.name.endsWith(".mp4") }
+        cacheDir.listFiles { f ->
+            (f.name.startsWith("story_") && f.name.endsWith(".mp4")) ||
+                (f.name.startsWith("photo_") && f.name.endsWith(".jpg"))
+        }
             ?.filter { it.lastModified() < limit }
             ?.forEach { it.delete() }
     }
@@ -41,9 +44,9 @@ private fun App() {
     val file = path?.let { File(it) }?.takeIf { it.exists() }
 
     if (file == null) {
-        CameraScreen(onRecorded = { path = it.absolutePath })
+        CameraScreen(onCaptured = { path = it.absolutePath })
     } else {
-        // "Rifai": scarta il video e torna alla camera
+        // "Rifai": scarta foto/video e torna alla camera
         val retake = {
             file.delete()
             path = null

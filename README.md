@@ -3,11 +3,14 @@
 App Android (Kotlin + Jetpack Compose + CameraX) per registrare video in stile Stories.
 
 ## Funzioni
-- CameraX con `Preview` + `VideoCapture`, legato al lifecycle; anteprima = inquadratura reale del video (ViewPort)
-- **Zoom fluido**: pizzica con due dita, oppure tieni premuto il pulsante e **scorri verso l'alto** mentre registri (anche durante la registrazione). Lo zoom viene interpolato a ogni frame
-- **Tieni premuto per registrare** (max 60 s); doppio tap sull'anteprima per girare la fotocamera
-- **Selettore FPS (24/30/60) e qualità (480p/720p/1080p/4K)**: mostra solo ciò che il dispositivo supporta; se la combinazione non è accettata, fallback automatico con avviso
-- **Revisione rapida**: anteprima in loop con *Rifai*, *Salva* (Movies/StoryCam), *Condividi* (`ACTION_SEND`) e *La tua storia IG* (intent `com.instagram.share.ADD_TO_STORY`, con fallback allo share sheet se Instagram non è installato)
+- CameraX con `Preview` + `VideoCapture` + `ImageCapture`, legato al lifecycle; anteprima = inquadratura reale di foto e video (ViewPort)
+- **Due modalità** (selettore "Storia" / "Video" in basso):
+  - **Storia**: *tocco breve* = scatto di una foto; *tieni premuto* = registra video finché il dito resta giù, con zoom trascinando verso l'alto
+  - **Video**: un tocco avvia la registrazione, un secondo tocco la ferma
+- **Zoom fluido**: pizzica con due dita (sempre, anche durante la registrazione); lo zoom è interpolato a ogni frame
+- **Cambio fotocamera anche durante la ripresa**: pulsante "↻ Gira" o doppio tap sull'anteprima. Usa le *persistent recording* di CameraX: la registrazione prosegue sulla nuova fotocamera (può esserci un breve stacco/blocco dell'immagine nel momento del cambio)
+- **Selettore FPS (24/30/60) e qualità (480p/720p/1080p/4K)**: mostra solo ciò che il dispositivo supporta; se la combinazione non è accettata, fallback automatico con avviso (se il device non regge video + foto insieme, resta attivo solo il video)
+- **Revisione rapida** per foto e video: *Rifai*, *Salva* (Pictures o Movies/StoryCam), *Condividi* (`ACTION_SEND`) e *La tua storia IG* (intent `com.instagram.share.ADD_TO_STORY`, con fallback allo share sheet se Instagram non è installato)
 
 ## Ottenere l'APK con GitHub Actions
 1. Crea un repository su GitHub e carica il contenuto di questa cartella (branch `main`).
