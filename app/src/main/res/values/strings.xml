@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">StoryCam</string>
+    <!-- Facebook App ID per la condivisione verso Instagram Stories (opzionale in debug, consigliato in produzione) -->
+    <string name="facebook_app_id" translatable="false"></string>
+</resources>

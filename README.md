@@ -1,0 +1,25 @@
+# StoryCam
+
+App Android (Kotlin + Jetpack Compose + CameraX) per registrare video in stile Stories.
+
+## Funzioni
+- CameraX con `Preview` + `VideoCapture`, legato al lifecycle; anteprima = inquadratura reale del video (ViewPort)
+- **Zoom fluido**: pizzica con due dita, oppure tieni premuto il pulsante e **scorri verso l'alto** mentre registri (anche durante la registrazione). Lo zoom viene interpolato a ogni frame
+- **Tieni premuto per registrare** (max 60 s); doppio tap sull'anteprima per girare la fotocamera
+- **Selettore FPS (24/30/60) e qualità (480p/720p/1080p/4K)**: mostra solo ciò che il dispositivo supporta; se la combinazione non è accettata, fallback automatico con avviso
+- **Revisione rapida**: anteprima in loop con *Rifai*, *Salva* (Movies/StoryCam), *Condividi* (`ACTION_SEND`) e *La tua storia IG* (intent `com.instagram.share.ADD_TO_STORY`, con fallback allo share sheet se Instagram non è installato)
+
+## Ottenere l'APK con GitHub Actions
+1. Crea un repository su GitHub e carica il contenuto di questa cartella (branch `main`).
+2. Vai su **Actions** → workflow **Build APK** (parte da solo a ogni push; oppure *Run workflow*).
+3. A fine run scarica l'artifact **storycam-debug-apk**, estrai lo zip e installa `app-debug.apk` sul telefono (consenti l'installazione da fonti sconosciute).
+
+Se la build fallisce, apri il log del passo *Build debug APK* e incollalo in chat.
+
+## Build in locale
+Apri la cartella in Android Studio (Hedgehog o più recente): genera da solo il Gradle wrapper. Poi *Build > Build APK(s)*.
+
+## Note
+- `minSdk` 29 (Android 10+)
+- Per Instagram Stories Meta richiede l'ID app Facebook come `source_application`: inseriscilo in `app/src/main/res/values/strings.xml` (`facebook_app_id`). In debug spesso funziona anche senza.
+- L'APK debug è firmato con la chiave di debug: va bene per i test, non per il Play Store.
