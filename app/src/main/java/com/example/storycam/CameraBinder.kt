@@ -5,6 +5,7 @@ import android.util.Range
 import androidx.camera.camera2.interop.Camera2CameraInfo
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.core.Camera
+import androidx.camera.core.CameraInfo
 import androidx.camera.core.CameraInfoUnavailableException
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageCapture
@@ -18,6 +19,7 @@ import androidx.camera.video.Recorder
 import androidx.camera.video.VideoCapture
 import androidx.camera.view.PreviewView
 import androidx.lifecycle.LifecycleOwner
+import kotlin.math.hypot
 
 /** Risultato del binding: contiene i valori EFFETTIVI dopo gli eventuali fallback. */
 data class BindResult(
@@ -33,6 +35,12 @@ data class BindResult(
     val error: String? = null,
     val minZoom: Float = 1f,
     val maxZoom: Float = 1f,
+    /** true se si sta usando la fotocamera grandangolare fisica (camera separata). */
+    val usingWide: Boolean = false,
+    /** true se il device ha un grandangolo fisico selezionabile e lo zoom < 1x non è già gestito dalla camera logica. */
+    val wideCamera: Boolean = false,
+    /** Rapporto di campo tra grandangolo e principale (es. 0.55 ≈ "0,5x"). */
+    val wideRatio: Float = 1f,
 )
 
 fun qualityLabel(q: Quality): String = when (q) {
@@ -41,6 +49,41 @@ fun qualityLabel(q: Quality): String = when (q) {
     Quality.HD -> "720p"
     Quality.SD -> "480p"
     else -> q.toString()
+}
+
+private class WideInfo(val info: CameraInfo, val cameraId: String, val ratio: Float)
+
+/** Lunghezza focale equivalente (35 mm) di una fotocamera, ricavata da Camera2. */
+@OptIn(ExperimentalCamera2Interop::class)
+private fun equivalentFocalLength(info: CameraInfo): Float? {
+    val c2 = Camera2CameraInfo.from(info)
+    val focal = c2.getCameraCharacteristic(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
+        ?.minOrNull() ?: return null
+    val size = c2.getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE) ?: return null
+    val diagonal = hypot(size.width, size.height)
+    if (diagonal <= 0f) return null
+    return focal * 43.27f / diagonal
+}
+
+/**
+ * Cerca tra le fotocamere posteriori un grandangolo fisico: la principale è la prima della lista
+ * (quella scelta da CameraX di default), il grandangolo è una camera con campo visivo nettamente
+ * più ampio (focale equivalente <= 75% di quella della principale) che supporta il video.
+ */
+@OptIn(ExperimentalCamera2Interop::class)
+private fun findWide(backInfos: List<CameraInfo>): WideInfo? {
+    if (backInfos.size < 2) return null
+    val mainFocal = equivalentFocalLength(backInfos.first()) ?: return null
+    return backInfos.drop(1).mapNotNull { info ->
+        val focal = equivalentFocalLength(info) ?: return@mapNotNull null
+        val ratio = focal / mainFocal
+        val hasVideo = QualitySelector.getSupportedQualities(info).isNotEmpty()
+        if (hasVideo && ratio <= 0.75f && ratio >= 0.3f) {
+            WideInfo(info, Camera2CameraInfo.from(info).cameraId, ratio)
+        } else {
+            null
+        }
+    }.minByOrNull { it.ratio }
 }
 
 private fun lensName(lens: Int) =
@@ -66,6 +109,7 @@ fun bindCamera(
     requestedFps: Int,
     requestedQuality: Quality,
     existingVideoCapture: VideoCapture<Recorder>? = null,
+    useWide: Boolean = false,
 ): BindResult {
     val notices = mutableListOf<String>()
     fun fail(msg: String) = BindResult(lensFacing = requestedLens, error = msg)
@@ -88,9 +132,24 @@ fun bindCamera(
             return fail("Nessuna fotocamera disponibile su questo dispositivo.")
         }
     }
-    val selector = selectorFor(lens)
-    val info = selector.filter(provider.availableCameraInfos).firstOrNull()
+    val defaultSelector = selectorFor(lens)
+    val candidates = defaultSelector.filter(provider.availableCameraInfos)
+    val mainInfo = candidates.firstOrNull()
         ?: return fail("Impossibile leggere le caratteristiche della fotocamera.")
+
+    // Grandangolo fisico (solo fotocamera posteriore). La principale resta sempre il default.
+    val wide = if (lens == CameraSelector.LENS_FACING_BACK) findWide(candidates) else null
+    val activeWide = if (useWide) wide else null
+    val info = activeWide?.info ?: mainInfo
+    val selector = if (activeWide != null) {
+        val wideId = activeWide.cameraId
+        CameraSelector.Builder()
+            .requireLensFacing(lens)
+            .addCameraFilter { infos -> infos.filter { Camera2CameraInfo.from(it).cameraId == wideId } }
+            .build()
+    } else {
+        defaultSelector
+    }
 
     // 2) Qualità video supportate + fallback
     val known = listOf(Quality.UHD, Quality.FHD, Quality.HD, Quality.SD)
@@ -194,6 +253,7 @@ fun bindCamera(
     }
 
     val zoomState = result.first.cameraInfo.zoomState.value
+    val minZoom = zoomState?.minZoomRatio ?: 1f
     return BindResult(
         camera = result.first,
         videoCapture = result.second,
@@ -204,7 +264,10 @@ fun bindCamera(
         supportedQualities = qualities,
         quality = quality,
         notices = notices,
-        minZoom = zoomState?.minZoomRatio ?: 1f,
+        minZoom = minZoom,
         maxZoom = zoomState?.maxZoomRatio ?: 1f,
+        usingWide = activeWide != null,
+        wideCamera = wide != null && (activeWide != null || minZoom >= 1f),
+        wideRatio = wide?.ratio ?: 1f,
     )
 }

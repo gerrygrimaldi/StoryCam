@@ -87,6 +87,7 @@ private class ZoomHolder {
     var shown by mutableFloatStateOf(1f)
     var min = 1f
     var max = 1f
+    var wideRatio = 1f
     fun set(v: Float) { target = v.coerceIn(min, max) }
     fun scaleBy(f: Float) = set(target * f)
 }
@@ -158,29 +159,59 @@ private fun CameraContent(hasAudio: Boolean, onCaptured: (File) -> Unit) {
     var isRecording by remember { mutableStateOf(false) }
     var recording by remember { mutableStateOf<Recording?>(null) }
     var photoBusy by remember { mutableStateOf(false) }
+    var wideActive by remember { mutableStateOf(false) }   // grandangolo fisico in uso
+    var wideBlocked by remember { mutableStateOf(false) }  // grandangolo non utilizzabile su questo device
     var elapsedMs by remember { mutableLongStateOf(0L) }
 
-    // (Ri)collega la camera quando cambiano fotocamera, FPS o qualità.
+    // (Ri)collega la camera quando cambiano fotocamera, FPS, qualità o grandangolo.
     // Se si sta registrando, riusa lo stesso VideoCapture: la registrazione (persistente) continua.
-    LaunchedEffect(lens, requestedFps, requestedQuality) {
+    LaunchedEffect(lens, requestedFps, requestedQuality, wideActive) {
         val provider = ProcessCameraProvider.getInstance(context).await()
         providerRef = provider
         val reuse = if (recording != null) bind?.videoCapture else null
         val previousLens = bind?.lensFacing
+        val previousWide = bind?.usingWide
+        val wantWide = wideActive && lens == CameraSelector.LENS_FACING_BACK
         val result = bindCamera(
-            provider, lifecycleOwner, previewView, lens, requestedFps, requestedQuality, reuse
+            provider, lifecycleOwner, previewView, lens, requestedFps, requestedQuality, reuse, wantWide
         )
-        if (reuse != null && result.error != null && previousLens != null && previousLens != lens) {
-            // Cambio non riuscito durante la registrazione: torna alla fotocamera precedente
-            notice = "Impossibile cambiare fotocamera durante la registrazione."
-            lens = previousLens
-            return@LaunchedEffect
+
+        if (result.error != null && (reuse != null || wantWide)) {
+            // Cambio non riuscito: torna alla configurazione precedente
+            notice = if (wantWide) {
+                "Fotocamera grandangolare non disponibile su questo dispositivo."
+            } else {
+                "Impossibile cambiare fotocamera durante la registrazione."
+            }
+            var changed = false
+            if (reuse != null && previousLens != null && previousLens != lens) {
+                lens = previousLens
+                changed = true
+            }
+            if (wantWide) {
+                wideBlocked = true
+                wideActive = false
+                changed = true
+            }
+            if (changed) return@LaunchedEffect
         }
+        if (wantWide && !result.usingWide) wideBlocked = true
+
+        // Passaggio principale <-> grandangolo: lo zoom "virtuale" deve proseguire senza reset
+        val wideSwitch = previousLens == result.lensFacing &&
+            previousWide != null && previousWide != result.usingWide
+
         bind = result
-        zoom.min = result.minZoom
-        zoom.max = result.maxZoom
-        zoom.set(1f)
-        pressZoom[0] = 1f
+        if (!result.usingWide) {
+            zoom.min = if (result.wideCamera) result.wideRatio else result.minZoom
+            zoom.max = result.maxZoom
+        }
+        zoom.wideRatio = result.wideRatio
+        if (!wideSwitch) {
+            zoom.set(1f)
+            zoom.shown = 1f
+            pressZoom[0] = 1f
+        }
         val messages = result.notices + listOfNotNull(result.error)
         if (messages.isNotEmpty()) notice = messages.joinToString("\n")
     }
@@ -193,17 +224,33 @@ private fun CameraContent(hasAudio: Boolean, onCaptured: (File) -> Unit) {
         }
     }
 
-    // Zoom fluido: insegue il target a ogni frame
+    // Zoom fluido: insegue il target a ogni frame.
+    // Lo zoom "virtuale" (< 1x = grandangolo) viene tradotto nello zoom della fotocamera in uso;
+    // se il device ha un grandangolo fisico separato, il passaggio avviene sotto 0,95x / sopra 1,05x.
     LaunchedEffect(bind?.camera) {
-        val cam = bind?.camera ?: return@LaunchedEffect
-        var current = cam.cameraInfo.zoomState.value?.zoomRatio ?: 1f
-        zoom.shown = current
+        val b = bind ?: return@LaunchedEffect
+        val cam = b.camera ?: return@LaunchedEffect
+        val camState = cam.cameraInfo.zoomState.value
+        val camMin = camState?.minZoomRatio ?: 1f
+        val camMax = camState?.maxZoomRatio ?: 1f
+        fun toCamera(v: Float): Float =
+            (if (b.usingWide) v / zoom.wideRatio else v).coerceIn(camMin, camMax)
+
+        var current = zoom.shown
+        cam.cameraControl.setZoomRatio(toCamera(current))
         while (isActive) {
             withFrameNanos { }
+            if (b.wideCamera && !wideBlocked) {
+                if (!b.usingWide && zoom.target < 0.95f) {
+                    wideActive = true
+                } else if (b.usingWide && zoom.target > 1.05f) {
+                    wideActive = false
+                }
+            }
             val diff = zoom.target - current
             if (abs(diff) > 0.002f) {
                 current += diff * 0.3f
-                cam.cameraControl.setZoomRatio(current)
+                cam.cameraControl.setZoomRatio(toCamera(current))
                 zoom.shown = current
             }
         }
@@ -233,6 +280,7 @@ private fun CameraContent(hasAudio: Boolean, onCaptured: (File) -> Unit) {
     fun flip() {
         if (bind?.videoCapture == null || photoBusy) return
         val current = bind?.lensFacing ?: lens
+        wideActive = false
         lens = if (current == CameraSelector.LENS_FACING_BACK)
             CameraSelector.LENS_FACING_FRONT else CameraSelector.LENS_FACING_BACK
     }
@@ -382,8 +430,15 @@ private fun CameraContent(hasAudio: Boolean, onCaptured: (File) -> Unit) {
                     fontWeight = FontWeight.Bold,
                 )
             }
-            if (zoom.shown > 1.05f || zoom.shown < 0.95f) {
+            if (zoom.shown > 1.05f) {
                 Text("%.1f×".format(zoom.shown), color = Color.White, fontWeight = FontWeight.Bold)
+            }
+            if (zoom.min < 0.95f) {
+                // Scorciatoie grandangolo / principale (attive anche durante la registrazione)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Pill("%.1f×".format(zoom.min), selected = zoom.shown < 0.95f) { zoom.set(zoom.min) }
+                    Pill("1×", selected = zoom.shown in 0.95f..1.05f) { zoom.set(1f) }
+                }
             }
             RecordButton(
                 mode = mode,
