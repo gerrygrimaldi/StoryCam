@@ -16,7 +16,13 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - uses: android-actions/setup-android@v3
+      # L'SDK Android è già preinstallato sui runner ubuntu-latest:
+      # basta accettare le licenze e assicurarsi che ci siano piattaforma e build-tools.
+      - name: Prepara Android SDK
+        run: |
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --licenses > /dev/null || true
+          "$SDKM" "platforms;android-34" "build-tools;34.0.0"
 
       # Nessun gradle wrapper nel repo: Gradle viene installato qui
       - uses: gradle/actions/setup-gradle@v4
