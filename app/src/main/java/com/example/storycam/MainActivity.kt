@@ -5,8 +5,6 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -20,7 +18,7 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         cleanOldRecordings()
         setContent {
-            MaterialTheme(colorScheme = darkColorScheme()) {
+            StoryCamTheme {
                 App()
             }
         }

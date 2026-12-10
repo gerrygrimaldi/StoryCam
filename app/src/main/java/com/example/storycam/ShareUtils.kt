@@ -5,7 +5,9 @@ import android.content.ClipData
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.media.MediaScannerConnection
 import android.net.Uri
+import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import android.widget.Toast
@@ -71,17 +73,35 @@ object ShareUtils {
         return false
     }
 
-    /** Salva in Pictures/StoryCam (foto) o Movies/StoryCam (video) tramite MediaStore. */
+    /** Su Android 6-9 per scrivere nella galleria serve il permesso di storage (richiesto a runtime). */
+    fun needsLegacyStoragePermission(): Boolean = Build.VERSION.SDK_INT in 23..28
+
+    /** Salva in Pictures/StoryCam (foto) o Movies/StoryCam (video). */
     fun saveToGallery(context: Context, file: File): Boolean {
         val photo = isPhoto(file)
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         val name = "StoryCam_$stamp." + if (photo) "jpg" else "mp4"
+        val dir = if (photo) Environment.DIRECTORY_PICTURES else Environment.DIRECTORY_MOVIES
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            saveWithMediaStore(context, file, name, dir, photo)
+        } else {
+            saveLegacy(context, file, name, dir)
+        }
+    }
+
+    /** Android 10+: MediaStore, nessun permesso necessario. */
+    private fun saveWithMediaStore(
+        context: Context,
+        file: File,
+        name: String,
+        dir: String,
+        photo: Boolean,
+    ): Boolean {
         val collection = if (photo) {
             MediaStore.Images.Media.EXTERNAL_CONTENT_URI
         } else {
             MediaStore.Video.Media.EXTERNAL_CONTENT_URI
         }
-        val dir = if (photo) Environment.DIRECTORY_PICTURES else Environment.DIRECTORY_MOVIES
         val values = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, name)
             put(MediaStore.MediaColumns.MIME_TYPE, mimeOf(file))
@@ -99,6 +119,26 @@ object ShareUtils {
             true
         } catch (e: Exception) {
             resolver.delete(uri, null, null)
+            false
+        }
+    }
+
+    /** Android 5-9: copia nella cartella pubblica e avvisa la galleria (richiede WRITE_EXTERNAL_STORAGE). */
+    @Suppress("DEPRECATION")
+    private fun saveLegacy(context: Context, file: File, name: String, dir: String): Boolean {
+        return try {
+            val folder = File(Environment.getExternalStoragePublicDirectory(dir), "StoryCam")
+            if (!folder.exists() && !folder.mkdirs()) return false
+            val dest = File(folder, name)
+            file.copyTo(dest, overwrite = true)
+            MediaScannerConnection.scanFile(
+                context,
+                arrayOf(dest.absolutePath),
+                arrayOf(mimeOf(file)),
+                null,
+            )
+            true
+        } catch (e: Exception) {
             false
         }
     }

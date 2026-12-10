@@ -1,11 +1,15 @@
 package com.example.storycam
 
+import android.Manifest
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
 import android.media.ExifInterface
 import android.net.Uri
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -19,6 +23,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -38,6 +43,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.ContextCompat
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
@@ -76,6 +82,30 @@ fun ReviewScreen(file: File, onRetake: () -> Unit) {
         }
     }
 
+    fun doSave() {
+        scope.launch {
+            val ok = withContext(Dispatchers.IO) { ShareUtils.saveToGallery(context, file) }
+            saved = ok
+            val where = if (isPhoto) "Pictures/StoryCam" else "Movies/StoryCam"
+            Toast.makeText(
+                context,
+                if (ok) "Salvato in $where" else "Salvataggio non riuscito",
+                Toast.LENGTH_SHORT,
+            ).show()
+        }
+    }
+
+    // Android 6-9: serve il permesso di storage per scrivere nella galleria
+    val storageLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            doSave()
+        } else {
+            Toast.makeText(context, "Permesso negato: impossibile salvare nella galleria", Toast.LENGTH_LONG).show()
+        }
+    }
+
     Box(Modifier.fillMaxSize().background(Color.Black)) {
         if (player != null) {
             AndroidView(
@@ -105,20 +135,22 @@ fun ReviewScreen(file: File, onRetake: () -> Unit) {
                 OutlinedButton(
                     onClick = onRetake,
                     modifier = Modifier.weight(1f),
-                    colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.7f),
+                        contentColor = MaterialTheme.colorScheme.onSurface,
+                    ),
                 ) { Text("Rifai") }
 
                 FilledTonalButton(
                     onClick = {
-                        scope.launch {
-                            val ok = withContext(Dispatchers.IO) { ShareUtils.saveToGallery(context, file) }
-                            saved = ok
-                            val where = if (isPhoto) "Pictures/StoryCam" else "Movies/StoryCam"
-                            Toast.makeText(
-                                context,
-                                if (ok) "Salvato in $where" else "Salvataggio non riuscito",
-                                Toast.LENGTH_SHORT,
-                            ).show()
+                        val needsPermission = ShareUtils.needsLegacyStoragePermission() &&
+                            ContextCompat.checkSelfPermission(
+                                context, Manifest.permission.WRITE_EXTERNAL_STORAGE
+                            ) != PackageManager.PERMISSION_GRANTED
+                        if (needsPermission) {
+                            storageLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                        } else {
+                            doSave()
                         }
                     },
                     enabled = !saved,

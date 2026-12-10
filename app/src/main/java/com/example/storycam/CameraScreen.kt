@@ -38,6 +38,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -115,13 +116,13 @@ fun CameraScreen(onCaptured: (File) -> Unit) {
         CameraContent(hasAudio = hasAudio, onCaptured = onCaptured)
     } else {
         Column(
-            modifier = Modifier.fillMaxSize().background(Color.Black).padding(32.dp),
+            modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).padding(32.dp),
             verticalArrangement = Arrangement.Center,
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             Text(
                 "Per registrare serve il permesso di usare la fotocamera.",
-                color = Color.White,
+                color = MaterialTheme.colorScheme.onBackground,
                 textAlign = TextAlign.Center,
             )
             Spacer(Modifier.size(16.dp))
@@ -405,12 +406,12 @@ private fun CameraContent(hasAudio: Boolean, onCaptured: (File) -> Unit) {
             notice?.let {
                 Text(
                     it,
-                    color = Color.White,
+                    color = MaterialTheme.colorScheme.onSurface,
                     fontSize = 13.sp,
                     textAlign = TextAlign.Center,
                     modifier = Modifier
                         .clip(RoundedCornerShape(12.dp))
-                        .background(Color(0xCC000000))
+                        .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.85f))
                         .padding(horizontal = 12.dp, vertical = 8.dp),
                 )
             }
@@ -431,7 +432,7 @@ private fun CameraContent(hasAudio: Boolean, onCaptured: (File) -> Unit) {
                 )
             }
             if (zoom.shown > 1.05f) {
-                Text("%.1f×".format(zoom.shown), color = Color.White, fontWeight = FontWeight.Bold)
+                Text("%.1f×".format(zoom.shown), color = MaterialTheme.colorScheme.onSurface, fontWeight = FontWeight.Bold)
             }
             if (zoom.min < 0.95f) {
                 // Scorciatoie grandangolo / principale (attive anche durante la registrazione)
@@ -459,7 +460,7 @@ private fun CameraContent(hasAudio: Boolean, onCaptured: (File) -> Unit) {
                     isRecording -> "Tocca per fermare la registrazione"
                     else -> "Tocca per avviare la registrazione"
                 },
-                color = Color.White.copy(alpha = 0.85f),
+                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.85f),
                 fontSize = 13.sp,
                 textAlign = TextAlign.Center,
             )
@@ -510,7 +511,7 @@ private fun RecordButton(
     val outer by animateDpAsState(if (holdLook) 104.dp else 80.dp, label = "outer")
     val inner by animateDpAsState(if (isRecording) 44.dp else 62.dp, label = "inner")
     val innerShape = if (isRecording && mode == CaptureMode.VIDEO) RoundedCornerShape(10.dp) else CircleShape
-    val ringColor = if (mode == CaptureMode.VIDEO) Color(0xFFFF3B30) else Color.White
+    val ringColor = if (mode == CaptureMode.VIDEO) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
 
     Box(
         modifier = Modifier
@@ -571,10 +572,11 @@ private fun RecordButton(
 
 @Composable
 private fun Pill(text: String, selected: Boolean, enabled: Boolean = true, onClick: () -> Unit) {
+    val scheme = MaterialTheme.colorScheme
     Box(
         modifier = Modifier
             .clip(RoundedCornerShape(50))
-            .background(if (selected) Color.White else Color(0x66000000))
+            .background(if (selected) scheme.primaryContainer else scheme.surface.copy(alpha = 0.55f))
             .clickable(enabled = enabled, onClick = onClick)
             .padding(horizontal = 12.dp, vertical = 6.dp)
             .alpha(if (enabled) 1f else 0.4f),
@@ -582,7 +584,7 @@ private fun Pill(text: String, selected: Boolean, enabled: Boolean = true, onCli
     ) {
         Text(
             text,
-            color = if (selected) Color.Black else Color.White,
+            color = if (selected) scheme.onPrimaryContainer else scheme.onSurface,
             fontSize = 13.sp,
             fontWeight = FontWeight.Medium,
         )
